@@ -65,10 +65,10 @@ from pathlib import Path
 DEFAULT_DOCUMENTS: list[dict] = [
     {
         "nome": "MROSC de A a Z",
-        "arquivo": "MROSC de A a Z  - versão final.pdf",
+        "arquivo": "MROSC de A a Z 3 - otimizado.pdf",
         "url": (
             "https://portaldeparcerias.prefeitura.sp.gov.br"
-            "/wp-content/uploads/2026/11/MROSC-de-A-a-Z-vers%C3%A3o-final.pdf"
+            "/wp-content/uploads/2026/12/MROSC-de-A-a-Z-3-otimizado.pdf"
         ),
     },
 ]
@@ -371,6 +371,20 @@ def _normalize(text: str) -> str:
     return " ".join(re.sub(r"\d+", " ", text).lower().split())
 
 
+def _check_divider(page):
+    """Se a pagina for divisoria de secao, retorna (titulo, secao); senao None."""
+    if len(page.chars) > DIVIDER_MAX_RAW_CHARS:
+        return None
+    raw = page.extract_text() or ""
+    if not raw.strip() or len(raw.strip()) >= DIVIDER_MAX_CHARS:
+        return None
+    titulo = _normalize(raw)
+    if not titulo or titulo.startswith("mrosc"):   # capa
+        return None
+    secao = DIVIDER_TITLES.get(titulo.rstrip("?").strip(), "institucional")
+    return titulo, secao
+
+
 def _detect_sections(pdf_path: Path):
     """
     Varre o PDF e detecta as paginas divisorias.
@@ -395,18 +409,14 @@ def _detect_sections(pdf_path: Path):
 
         for page_index in range(total):
             page = pdf.pages[page_index]
-            if len(page.chars) > DIVIDER_MAX_RAW_CHARS:
-                continue
-            raw = page.extract_text() or ""
-            if not raw.strip() or len(raw.strip()) >= DIVIDER_MAX_CHARS:
-                continue
-
-            titulo = _normalize(raw)
-            if not titulo or titulo.startswith("mrosc"):   # capa
-                continue
-            secao = DIVIDER_TITLES.get(titulo.rstrip("?").strip(), "institucional")
-            dividers.append((page_index + 1, titulo, secao))
-            logger.info("  Divisoria p.%-4d %-14s (%s)", page_index + 1, secao, titulo)
+            try:
+                div = _check_divider(page)
+                if div is not None:
+                    titulo, secao = div
+                    dividers.append((page_index + 1, titulo, secao))
+                    logger.info("  Divisoria p.%-4d %-14s (%s)", page_index + 1, secao, titulo)
+            finally:
+                page.flush_cache()
 
     for secao in ("glossario", "lei"):
         if not any(d[2] == secao for d in dividers):
@@ -491,45 +501,45 @@ def build_records(
 
     logger.info("Processando: %s -> %s", config.nome, config.arquivo)
 
-    try:
-        page_section_fn, dividers, total_pages = _detect_sections(config.arquivo)
-    except Exception as exc:
-        logger.error("Erro ao detectar secoes em '%s'.: %s", config.nome, exc)
-        summary.documentos_com_erro += 1
-        return records, preview_data
-
-    faixas = []
-    inicios = [(1, "institucional")] + [(d[0], d[2]) for d in dividers]
-    for i, (inicio, secao) in enumerate(inicios):
-        fim = inicios[i + 1][0] - 1 if i + 1 < len(inicios) else total_pages
-        if fim < inicio:
-            continue
-        if faixas and faixas[-1][2] == secao:
-            faixas[-1][1] = fim
-        else:
-            faixas.append([inicio, fim, secao])
-    logger.info("Secoes: %s", " | ".join("%s=%d-%d" % (sec, a, b) for a, b, sec in faixas))
+    dividers: list = []
+    section = "institucional"
 
     try:
         with pdfplumber.open(str(config.arquivo)) as pdf:
+            total_pages = len(pdf.pages)
+            logger.info("Extraindo %d paginas em passagem unica...", total_pages)
+
             for page_index in range(total_pages):
                 page_num = page_index + 1
-                section  = page_section_fn(page_num)
                 page     = pdf.pages[page_index]
 
-                titulos, conteudo, noise_count = _extract_page(page, section)
+                try:
+                    div = _check_divider(page)
+                    if div is not None:
+                        titulo, secao = div
+                        section = secao
+                        dividers.append((page_num, titulo, secao))
+                        logger.info("  Divisoria p.%-4d %-14s (%s)", page_num, secao, titulo)
 
-                # Coleta amostras para preview (ate PREVIEW_SAMPLES_PER_SECTION por secao)
-                if section in preview_data and len(preview_data[section]) < PREVIEW_SAMPLES_PER_SECTION:
-                    if conteudo or titulos:
-                        raw_text = page.extract_text() or ""
-                        preview_data[section].append({
-                            "pagina":      page_num,
-                            "raw":         raw_text,
-                            "titulos":     titulos,
-                            "conteudo":    conteudo,
-                            "noise_count": noise_count,
-                        })
+                    titulos, conteudo, noise_count = _extract_page(page, section)
+
+                    # Coleta amostras para preview (ate PREVIEW_SAMPLES_PER_SECTION por secao)
+                    if section in preview_data and len(preview_data[section]) < PREVIEW_SAMPLES_PER_SECTION:
+                        if conteudo or titulos:
+                            raw_text = page.extract_text() or ""
+                            preview_data[section].append({
+                                "pagina":      page_num,
+                                "raw":         raw_text,
+                                "titulos":     titulos,
+                                "conteudo":    conteudo,
+                                "noise_count": noise_count,
+                            })
+                finally:
+                    # Libera objetos vetoriais da pagina para evitar estouro de memoria
+                    page.flush_cache()
+
+                if page_num % 50 == 0:
+                    logger.info("  Progresso: %d/%d paginas...", page_num, total_pages)
 
                 chars_total = len(conteudo) + sum(len(t) for t in titulos)
                 summary.total_chars_conteudo += chars_total
@@ -557,6 +567,22 @@ def build_records(
         logger.error("Erro durante extracao de '%s'.: %s", config.nome, exc)
         summary.documentos_com_erro += 1
         return [], preview_data
+
+    for secao in ("glossario", "lei"):
+        if not any(d[2] == secao for d in dividers):
+            logger.warning("Divisoria da secao '%s' NAO encontrada!", secao)
+
+    faixas = []
+    inicios = [(1, "institucional")] + [(d[0], d[2]) for d in dividers]
+    for i, (inicio, secao) in enumerate(inicios):
+        fim = inicios[i + 1][0] - 1 if i + 1 < len(inicios) else total_pages
+        if fim < inicio:
+            continue
+        if faixas and faixas[-1][2] == secao:
+            faixas[-1][1] = fim
+        else:
+            faixas.append([inicio, fim, secao])
+    logger.info("Secoes: %s", " | ".join("%s=%d-%d" % (sec, a, b) for a, b, sec in faixas))
 
     summary.documentos_processados += 1
     logger.info("  OK  %d paginas extraidas de '%s'.", len(records), config.nome)

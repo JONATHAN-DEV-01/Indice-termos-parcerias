@@ -114,6 +114,7 @@ CLASSES_TO_REMOVE = [
     "editais-toolbar", "editais-contador", "editais-vazio", "card-edital-btn",
     "capacitacoes-toolbar", "capacitacoes-sem-resultado",
     "manuais-toolbar", "manuais-sem-resultado",
+    "ppn-acoes", "ppn-status",
     # Controles e mensagens de erro do visualizador de PDF do MROSC de A a Z
     "mz-viewer",
     # Elementor / Royal Addons / HFE navigation
@@ -156,10 +157,19 @@ RENDER_ASSENTAR_MS  = 1000    # folga para os scripts terminarem de montar a tel
 # Elementos que precisam existir depois da renderização. Se não aparecerem, a
 # página é tratada como erro: indexá-la assim apagaria os cards da busca.
 SELETORES_OBRIGATORIOS = {
-    "/":           [".editais-carrossel-item", ".nc-card"],
-    "/editais/":   ["#editais-lista .card-edital"],
+    "/":             [".editais-carrossel-item", ".nc-card"],
+    "/editais/":     ["#editais-lista .card-edital"],
     "/capacitacao/": ["#capacitacoes-lista .card-capacitacao"],
+    "/noticias/":    [".ppn-lista .ppn-card"],
 }
+
+# Botões de "Carregar mais" a clicar repetidamente até desaparecerem, para
+# descobrir todos os itens paginados por JavaScript (ex.: notícias antigas).
+# Mapeia caminho -> (seletor_do_botao, seletor_dos_itens).
+BOTOES_CARREGAR_MAIS = {
+    "/noticias/": ("button.ppn-mais", ".ppn-lista .ppn-card"),
+}
+MAX_CLIQUES_CARREGAR_MAIS = 50
 
 # Carrosséis em loop duplicam os slides no DOM. Só a primeira cópia de cada
 # texto é mantida.
@@ -618,18 +628,50 @@ class Renderizador:
         )
         route.abort() if bloquear else route.continue_()
 
+    def _expandir_carregar_mais(self, pagina, seletor_botao: str, seletor_itens: str, url: str) -> None:
+        """Clica em botões de paginação JS até todos os itens serem carregados."""
+        botao = pagina.locator(seletor_botao).first
+        for clique in range(1, MAX_CLIQUES_CARREGAR_MAIS + 1):
+            if botao.count() == 0 or not botao.is_visible() or botao.is_disabled():
+                break
+            qtd_antes = pagina.locator(seletor_itens).count()
+            botao.click()
+            try:
+                pagina.wait_for_function(
+                    """([selBtn, selItem, antes]) => {
+                        const btn = document.querySelector(selBtn);
+                        const oculto = !btn || btn.hidden || btn.offsetParent === null;
+                        const ocupado = document.querySelector('[aria-busy="true"]') !== null;
+                        if (ocupado) return false;
+                        if (oculto) return true;
+                        if (btn.disabled) return false;
+                        return document.querySelectorAll(selItem).length > antes;
+                    }""",
+                    arg=[seletor_botao, seletor_itens, qtd_antes],
+                    timeout=RENDER_SELETOR_MS,
+                )
+            except Exception:
+                log.warning("Timeout ao expandir '%s' em %s (clique %d).", seletor_botao, url, clique)
+                break
+            qtd_depois = pagina.locator(seletor_itens).count()
+            log.info("  Expandido '%s' em %s (clique %d: %d → %d itens)", seletor_botao, url, clique, qtd_antes, qtd_depois)
+
     def renderizar(self, url: str) -> str:
         """Retorna o HTML renderizado. Falha se um elemento obrigatório não surgir."""
         pagina = self._contexto.new_page()
         try:
+            caminho = urlparse(url).path
             pagina.goto(url, wait_until="load", timeout=RENDER_TIMEOUT_MS)
             try:
                 pagina.wait_for_load_state("networkidle", timeout=RENDER_IDLE_MS)
             except Exception:
                 log.debug("Rede não ficou ociosa a tempo: %s", url)
-            for seletor in SELETORES_OBRIGATORIOS.get(urlparse(url).path, []):
+            for seletor in SELETORES_OBRIGATORIOS.get(caminho, []):
                 # "attached": cards além do limite "Mostrar mais" ficam ocultos, mas contam.
                 pagina.wait_for_selector(seletor, state="attached", timeout=RENDER_SELETOR_MS)
+            if caminho in BOTOES_CARREGAR_MAIS:
+                sel_btn, sel_itens = BOTOES_CARREGAR_MAIS[caminho]
+                self._expandir_carregar_mais(pagina, sel_btn, sel_itens, url)
             pagina.wait_for_timeout(RENDER_ASSENTAR_MS)
             return pagina.content()
         finally:
