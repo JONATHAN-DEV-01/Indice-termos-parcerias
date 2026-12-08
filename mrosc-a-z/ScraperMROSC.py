@@ -65,10 +65,10 @@ from pathlib import Path
 DEFAULT_DOCUMENTS: list[dict] = [
     {
         "nome": "MROSC de A a Z",
-        "arquivo": "MROSC de A a Z 3 - otimizado.pdf",
+        "arquivo": "MROSC de A a Z_Versão Final_Selo de Linguagem Simples 2 - otimizado.pdf",
         "url": (
-            "https://portaldeparcerias.prefeitura.sp.gov.br"
-            "/wp-content/uploads/2026/12/MROSC-de-A-a-Z-3-otimizado.pdf"
+            "https://portaldeparcerias.prefeitura.sp.gov.br/wp-content/uploads/2026/12"
+            "/MROSC-de-A-a-Z_Versao-Final_Selo-de-Linguagem-Simples-2-otimizado.pdf"
         ),
     },
 ]
